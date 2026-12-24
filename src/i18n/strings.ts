@@ -3,6 +3,7 @@ export interface Strings {
   SearchPlaceholder: string;
   ClearSearch: string;
   MaxSelection: string;
+  AndOthers: string;
   IdleStart: string;
   IdleStop: string;
   LoadingList: string;
@@ -45,6 +46,7 @@ export const ja: Strings = {
   SearchPlaceholder: "ゲームを検索...",
   ClearSearch: "検索をクリア",
   MaxSelection: "同時に起動できるのは 32 本までです",
+  AndOthers: " ほか {n} 本",
   IdleStart: "▶ 起動",
   IdleStop: "■ 停止",
   LoadingList: "検出対象ゲームの一覧を取得中...",
@@ -87,6 +89,7 @@ export const en: Strings = {
   SearchPlaceholder: "Search games...",
   ClearSearch: "Clear search",
   MaxSelection: "Up to 32 games can run at the same time",
+  AndOthers: " and {n} more",
   IdleStart: "▶ Start",
   IdleStop: "■ Stop",
   LoadingList: "Fetching detectable games...",

@@ -67,12 +67,14 @@ impl Ledger {
         }
     }
 
-    /// Leftovers from the previous run; the ledger is emptied.
-    pub fn take_all(&self) -> Vec<PlacedEntry> {
-        let mut entries = self.entries.lock().unwrap();
-        let all = entries.drain().map(|(_, e)| e).collect();
-        self.save(&entries);
-        all
+    pub fn get(&self, id: &str) -> Option<PlacedEntry> {
+        self.entries.lock().unwrap().get(id).cloned()
+    }
+
+    /// Everything still recorded. Entries stay until `remove`, so leftovers that could
+    /// not be cleaned up are tried again on the next launch.
+    pub fn all(&self) -> Vec<PlacedEntry> {
+        self.entries.lock().unwrap().values().cloned().collect()
     }
 
     fn save(&self, entries: &HashMap<String, PlacedEntry>) {

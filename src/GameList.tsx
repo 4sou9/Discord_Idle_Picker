@@ -107,7 +107,13 @@ const GameRow = memo(function GameRow({
       className={"game-row" + (selected ? " selected" : "") + (disabled ? " disabled" : "")}
       onContextMenu={(e) => {
         e.preventDefault();
-        onContextMenu(game, e.clientX, e.clientY);
+        // The Menu key / Shift+F10 reports (0, 0); open the menu at the row instead.
+        if (e.clientX === 0 && e.clientY === 0) {
+          const rect = e.currentTarget.getBoundingClientRect();
+          onContextMenu(game, rect.left + 24, rect.bottom);
+        } else {
+          onContextMenu(game, e.clientX, e.clientY);
+        }
       }}
     >
       <button

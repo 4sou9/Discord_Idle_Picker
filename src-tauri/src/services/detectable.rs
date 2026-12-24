@@ -45,7 +45,7 @@ pub fn fetch() -> Result<Vec<DetectableGame>, String> {
         .user_agent("DiscordIdlePicker")
         .build()
         .map_err(|e| e.to_string())?;
-    let apps: Vec<RawApp> = client
+    let apps: Vec<serde_json::Value> = client
         .get(DETECTABLE_URL)
         .send()
         .and_then(|r| r.error_for_status())
@@ -53,9 +53,20 @@ pub fn fetch() -> Result<Vec<DetectableGame>, String> {
         .json()
         .map_err(|e| e.to_string())?;
 
+    let games = trim(apps);
+    if games.is_empty() {
+        // Not a list this app understands; do not let it replace a working cache.
+        return Err("no usable entries in the detectable list".into());
+    }
+    Ok(games)
+}
+
+/// Keeps the entries this app can start. Entries of an unexpected shape are skipped, so
+/// one of them does not make the whole list unavailable.
+fn trim(apps: Vec<serde_json::Value>) -> Vec<DetectableGame> {
     let mut seen = HashSet::new();
     let mut games = Vec::new();
-    for app in apps {
+    for app in apps.into_iter().filter_map(|v| serde_json::from_value::<RawApp>(v).ok()) {
         if app.name.trim().is_empty() || !seen.insert(app.id.clone()) {
             continue;
         }
@@ -73,7 +84,7 @@ pub fn fetch() -> Result<Vec<DetectableGame>, String> {
         });
     }
     games.sort_by_cached_key(|g| g.name.to_lowercase());
-    Ok(games)
+    games
 }
 
 /// Spec §3.1: win32, not a `>` pattern, prefer non-launchers, then the shallowest
@@ -114,15 +125,38 @@ pub fn exe_path_components(path: &str) -> Option<Vec<&str>> {
             && *part != ".."
             && !part.ends_with('.')
             && !part.ends_with(' ')
+            && !is_device_name(part)
             && !part.chars().any(|c| c.is_control() || FORBIDDEN.contains(c))
     };
     let parts: Vec<&str> = path.split('/').collect();
     parts.iter().all(valid).then_some(parts)
 }
 
+/// `con`, `nul.exe`, ... open a device instead of a file on some Windows versions.
+fn is_device_name(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or(part).trim_end().to_ascii_lowercase();
+    matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        || stem
+            .strip_prefix("com")
+            .or_else(|| stem.strip_prefix("lpt"))
+            .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skips_malformed_entries() {
+        let apps = serde_json::json!([
+            { "id": 5, "name": "numeric id" },
+            { "id": "1", "name": null },
+            { "id": "2", "name": "Good", "executables": [{ "name": "good.exe", "os": "win32" }] },
+            { "id": "3", "name": "Nothing to detect" }
+        ]);
+        let games = trim(serde_json::from_value(apps).unwrap());
+        assert_eq!(games.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["2"]);
+    }
 
     fn exe(name: &str, launcher: bool) -> RawExecutable {
         RawExecutable { name: name.into(), os: Some("win32".into()), is_launcher: Some(launcher) }
@@ -140,6 +174,9 @@ mod tests {
         assert!(exe_path_components("c:/x.exe").is_none());
         assert!(exe_path_components("a\\b.exe").is_none());
         assert!(exe_path_components("dir//x.exe").is_none());
+        assert!(exe_path_components("game/NUL.exe").is_none());
+        assert!(exe_path_components("com1.exe").is_none());
+        assert!(exe_path_components("command/console.exe").is_some());
         assert_eq!(exe_path_components("stardew valley/stardew valley.exe"), Some(vec!["stardew valley", "stardew valley.exe"]));
     }
 }

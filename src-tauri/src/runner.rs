@@ -11,7 +11,7 @@ use chrono::{DateTime, Local};
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE};
 
-use crate::discord_log::{self, DetectionTracker, Target};
+use crate::discord_log::{self, DetectionTracker, LogReader, Target};
 use crate::ledger::{Ledger, PlacedEntry};
 use crate::models::{GameEntry, RunningState};
 use crate::placement;
@@ -90,17 +90,20 @@ impl Runner {
     /// including entries in the ledger of the old data folder `legacy_dir`, which is
     /// then deleted. Nothing can be running yet thanks to single-instance.
     pub fn remove_leftovers(&self, legacy_dir: &Path) {
-        let mut entries = self.inner.ledger.take_all();
+        let ledger = &self.inner.ledger;
         if legacy_dir.is_dir() {
-            entries.extend(Ledger::open(legacy_dir.join("placed.json")).take_all());
+            for entry in Ledger::open(legacy_dir.join("placed.json")).all() {
+                ledger.upsert(entry);
+            }
         }
 
         let mut registration_removed = false;
-        for entry in entries {
-            if let Some(registration) = &entry.registration {
-                registration_removed |= placement::unregister(registration);
+        for entry in ledger.all() {
+            let cleaned = placement::clean_up(&entry);
+            registration_removed |= cleaned.unregistered;
+            if cleaned.complete {
+                ledger.remove(&entry.id);
             }
-            placement::remove_files(&entry);
         }
         let _ = std::fs::remove_dir_all(&self.inner.runtime_dir);
         let _ = std::fs::remove_dir_all(legacy_dir);
@@ -126,6 +129,12 @@ impl Runner {
             let finished = processes.remove(&id).unwrap();
             inner.clean_up(&finished);
         }
+        // Files an earlier stop could not delete would block this start.
+        if let Some(leftover) = inner.ledger.get(&id) {
+            if placement::clean_up(&leftover).complete {
+                inner.ledger.remove(&id);
+            }
+        }
 
         let plan = placement::plan(game, &inner.runtime_dir)?;
         if !inner.dummy_exe.is_file() {
@@ -141,7 +150,7 @@ impl Runner {
         };
         inner.ledger.upsert(ledger_entry.clone());
 
-        let log_offset = discord_log::current_size();
+        let log = LogReader::from_end();
         let spawned = placement::stage(&plan, &inner.dummy_exe)
             .and_then(|()| match &ledger_entry.registration {
                 Some(registration) => placement::register(registration, &game.game.name),
@@ -157,11 +166,9 @@ impl Runner {
         let child = match spawned {
             Ok(child) => child,
             Err(e) => {
-                if let Some(registration) = &ledger_entry.registration {
-                    placement::unregister(registration);
+                if placement::clean_up(&ledger_entry).complete {
+                    inner.ledger.remove(&id);
                 }
-                placement::remove_files(&ledger_entry);
-                inner.ledger.remove(&id);
                 return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
                     "file_exists".into()
                 } else {
@@ -190,7 +197,7 @@ impl Runner {
         if let Some((token, target)) = wait {
             let weak = Arc::downgrade(inner);
             thread::spawn(move || {
-                discord_log::wait_for_detection(log_offset, &[target], START_DETECT_TIMEOUT, START_DETECT_GRACE);
+                discord_log::wait_for_detection(log, &[target], START_DETECT_TIMEOUT, START_DETECT_GRACE);
                 if let Some(inner) = weak.upgrade() {
                     inner.remove_registrations(&[(id, token)]);
                 }
@@ -267,14 +274,11 @@ impl Inner {
     }
 
     /// Registration → files → ledger (spec §6.3 stop order). The process has exited.
+    /// Anything that could not be removed stays in the ledger for a later attempt.
     fn clean_up(&self, game: &RunningGame) {
-        if game.registered {
-            if let Some(registration) = &game.entry.registration {
-                placement::unregister(registration);
-            }
+        if placement::clean_up(&game.ledger_entry()).complete {
+            self.ledger.remove(&game.entry.id);
         }
-        placement::remove_files(&game.entry);
-        self.ledger.remove(&game.entry.id);
         self.tracker.untrack(&game.entry.id);
     }
 
@@ -299,18 +303,22 @@ impl Inner {
     /// Spec §3.4-2: Discord (re)started, so it will scan again. Temporarily register
     /// every running uninstalled Steam game until Discord has picked them up.
     fn reregister_for_discord(self: &Arc<Self>) {
-        let log_offset = discord_log::current_size();
+        let log = LogReader::from_end();
         let mut waiting = Vec::new();
         let mut targets = Vec::new();
         {
             let mut processes = self.processes.lock().unwrap();
             for (id, game) in processes.iter_mut() {
-                let Some(registration) = game.entry.registration.clone() else {
+                let Some(app_id) = game.entry.registration.as_ref().map(|r| r.app_id) else {
                     continue;
                 };
                 if game.registered || !matches!(game.child.try_wait(), Ok(None)) {
                     continue;
                 }
+                let Ok(registration) = placement::renew_registration(app_id) else {
+                    continue;
+                };
+                game.entry.registration = Some(registration.clone());
                 game.registered = true;
                 self.ledger.upsert(game.ledger_entry());
                 if placement::register(&registration, &game.name).is_err() {
@@ -326,7 +334,7 @@ impl Inner {
         if waiting.is_empty() {
             return;
         }
-        discord_log::wait_for_detection(log_offset, &targets, RESTART_DETECT_TIMEOUT, RESTART_DETECT_GRACE);
+        discord_log::wait_for_detection(log, &targets, RESTART_DETECT_TIMEOUT, RESTART_DETECT_GRACE);
         self.remove_registrations(&waiting);
     }
 }
@@ -361,9 +369,12 @@ fn follow_log(inner: Weak<Inner>) {
 
 /// Opens Explorer with the file selected.
 pub fn reveal_in_explorer(path: &Path) -> std::io::Result<()> {
-    let mut arg = std::ffi::OsString::from("/select,");
+    // Explorer parses its own command line and only understands quotes around the path,
+    // not around the whole argument as `arg` would add for a path with spaces.
+    let mut arg = std::ffi::OsString::from("/select,\"");
     arg.push(path);
-    Command::new("explorer.exe").arg(arg).spawn().map(|_| ())
+    arg.push("\"");
+    Command::new("explorer.exe").raw_arg(arg).spawn().map(|_| ())
 }
 
 fn post_close(pid: u32) {

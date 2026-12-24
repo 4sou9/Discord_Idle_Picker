@@ -16,8 +16,9 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
-                let _ = window.set_focus();
+                // Restore first: focusing a minimized window does not bring it up.
                 let _ = window.unminimize();
+                let _ = window.set_focus();
             }
         }))
         .setup(|app| {

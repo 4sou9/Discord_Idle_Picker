@@ -67,15 +67,21 @@ export default function App() {
   const [sortAscending, setSortAscending] = useState(true);
   const [loadMessage, setLoadMessage] = useState("");
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isStarting, setIsStarting] = useState(false);
   const [discordRunning, setDiscordRunning] = useState(true);
   const [notice, setNotice] = useState("");
   const [steamRestartNeeded, setSteamRestartNeeded] = useState(false);
 
   const settingsRef = useRef<AppSettings>({ language: lang, filter: "all", selectedGames: [], favorites: [] });
+  // Until the saved settings are loaded, saving would overwrite them with empty lists.
+  const settingsLoadedRef = useRef(false);
   const gamesById = useMemo(() => new Map(games.map((g) => [g.id, g])), [games]);
 
   const isRunning = runningIds.size > 0;
   const runningKeyRef = useRef("");
+  // Latest selection for async work that outlives a render (see startAll).
+  const selectedIdsRef = useRef(selectedIds);
+  selectedIdsRef.current = selectedIds;
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   const applyRunning = useCallback((states: RunningState[]) => {
@@ -128,20 +134,25 @@ export default function App() {
   // ── Initial load ──────────────────────────────────────────────────────
   useEffect(() => {
     (async () => {
-      const [payload, settings] = await Promise.all([api.loadGames(), api.loadSettings()]);
-      settingsRef.current = settings;
-      setSelectedIds(new Set(settings.selectedGames));
-      setFavoriteIds(new Set(settings.favorites));
-      if (FILTERS.some((f) => f.value === settings.filter)) setFilter(settings.filter);
-      if (payload) {
-        setGames(payload.games);
-        setSteamFound(payload.steamFound);
-      }
-      setSteamRestartNeeded(await api.steamRestartNeeded());
-      applyRunning(await api.getRunning());
+      try {
+        const [payload, settings] = await Promise.all([api.loadGames(), api.loadSettings()]);
+        settingsRef.current = settings;
+        settingsLoadedRef.current = true;
+        setSelectedIds(new Set(settings.selectedGames));
+        setFavoriteIds(new Set(settings.favorites));
+        if (FILTERS.some((f) => f.value === settings.filter)) setFilter(settings.filter);
+        if (payload) {
+          setGames(payload.games);
+          setSteamFound(payload.steamFound);
+        }
+        setSteamRestartNeeded(await api.steamRestartNeeded());
+        applyRunning(await api.getRunning());
 
-      const stale = !payload || Date.now() - new Date(payload.fetchedAt).getTime() > CACHE_TTL_MS;
-      if (stale) void refreshGames(payload !== null);
+        const stale = !payload || Date.now() - new Date(payload.fetchedAt).getTime() > CACHE_TTL_MS;
+        if (stale) void refreshGames(payload !== null);
+      } catch (e) {
+        setLoadMessage(t.LoadError + String(e));
+      }
     })();
   }, [refreshGames, applyRunning]);
 
@@ -164,7 +175,7 @@ export default function App() {
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
     const settings: AppSettings = { ...settingsRef.current, ...patch };
     settingsRef.current = settings;
-    void api.saveSettings(settings);
+    if (settingsLoadedRef.current) void api.saveSettings(settings);
   }, []);
 
   const changeFilter = useCallback(
@@ -179,66 +190,95 @@ export default function App() {
   // (spec §4.6), so this only ever adds or removes the clicked ID.
   const toggleFavorite = useCallback(
     (id: string) => {
-      setFavoriteIds((prev) => {
-        const next = new Set(prev);
-        if (next.has(id)) next.delete(id);
-        else next.add(id);
-        updateSettings({ favorites: Array.from(next) });
-        return next;
-      });
+      const next = new Set(favoriteIds);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      setFavoriteIds(next);
+      updateSettings({ favorites: Array.from(next) });
     },
-    [updateSettings]
+    [favoriteIds, updateSettings]
   );
 
-  const startOne = useCallback(
-    async (id: string) => {
-      try {
-        await api.startGame(id);
-        return true;
-      } catch (e) {
-        const name = gamesById.get(id)?.name ?? id;
-        showNotice(`${name}: ${errorText(t, e)}`);
-        return false;
-      }
+  /** "Name: reason", or "Name and N more: reason" when several failed the same way. */
+  const showStartErrors = useCallback(
+    (failures: { id: string; error: unknown }[]) => {
+      if (failures.length === 0) return;
+      const reason = errorText(t, failures[0].error);
+      const same = failures.filter((f) => errorText(t, f.error) === reason);
+      const name = gamesById.get(same[0].id)?.name ?? same[0].id;
+      const others = same.length > 1 ? t.AndOthers.replace("{n}", String(same.length - 1)) : "";
+      showNotice(`${name}${others}: ${reason}`);
     },
     [gamesById, showNotice]
   );
 
   // ── Selection ────────────────────────────────────────────────────────
+  // Saved selections missing from the list have no row to uncheck, so only games in
+  // the list count toward the cap.
+  const selectedInListCount = useMemo(
+    () => Array.from(selectedIds).filter((id) => gamesById.has(id)).length,
+    [selectedIds, gamesById]
+  );
+
   const toggleSelected = useCallback(
     (id: string, checked: boolean) => {
-      if (checked && !selectedIds.has(id) && selectedIds.size >= MAX_SELECTION) {
+      if (checked === selectedIds.has(id)) return;
+      if (checked && selectedInListCount >= MAX_SELECTION) {
         showNotice(t.MaxSelection);
         return;
       }
-      setSelectedIds((prev) => {
-        if (checked && prev.size >= MAX_SELECTION) return prev; // hard cap, ignore
-        const next = new Set(prev);
-        if (checked) next.add(id);
-        else next.delete(id);
-        updateSettings({ selectedGames: Array.from(next) });
-        return next;
-      });
+      const next = new Set(selectedIds);
+      if (checked) next.add(id);
+      else next.delete(id);
+      setSelectedIds(next);
+      updateSettings({ selectedGames: Array.from(next) });
 
       if (isRunning) {
-        if (checked) {
-          void startOne(id).then(async () => applyRunning(await api.getRunning()));
-        } else {
-          void api.stopGame(id).then(async () => applyRunning(await api.getRunning()));
-        }
+        void (async () => {
+          try {
+            if (checked) await api.startGame(id);
+            else await api.stopGame(id);
+          } catch (error) {
+            showStartErrors([{ id, error }]);
+          }
+          applyRunning(await api.getRunning());
+        })();
       }
     },
-    [isRunning, updateSettings, startOne, applyRunning, selectedIds, showNotice]
+    [isRunning, updateSettings, showStartErrors, applyRunning, selectedIds, selectedInListCount, showNotice]
   );
 
   // ── Start / stop ─────────────────────────────────────────────────────
+  // Dummies start one at a time, so the button stays disabled until all have started.
+  // The selection is re-read after each start: games checked meanwhile are started too,
+  // and games unchecked meanwhile are stopped again.
   const startAll = useCallback(async () => {
-    for (const id of selectedIds) {
-      if (!gamesById.has(id)) continue;
-      await startOne(id);
+    setIsStarting(true);
+    try {
+      const attempted = new Set<string>();
+      const started = new Set<string>();
+      const failures: { id: string; error: unknown }[] = [];
+      // Games that reappear in the list can push the selection past the cap.
+      while (started.size < MAX_SELECTION) {
+        const id = Array.from(selectedIdsRef.current).find((id) => gamesById.has(id) && !attempted.has(id));
+        if (id === undefined) break;
+        attempted.add(id);
+        try {
+          await api.startGame(id);
+          started.add(id);
+        } catch (error) {
+          failures.push({ id, error });
+        }
+      }
+      for (const id of started) {
+        if (!selectedIdsRef.current.has(id)) await api.stopGame(id);
+      }
+      applyRunning(await api.getRunning());
+      showStartErrors(failures);
+    } finally {
+      setIsStarting(false);
     }
-    applyRunning(await api.getRunning());
-  }, [selectedIds, gamesById, startOne, applyRunning]);
+  }, [gamesById, showStartErrors, applyRunning]);
 
   const stopAll = useCallback(async () => {
     await api.stopAll();
@@ -246,9 +286,10 @@ export default function App() {
   }, [applyRunning]);
 
   const toggleRun = useCallback(() => {
+    if (isStarting) return;
     if (isRunning) void stopAll();
     else void startAll();
-  }, [isRunning, startAll, stopAll]);
+  }, [isRunning, isStarting, startAll, stopAll]);
 
   // ── Sort ─────────────────────────────────────────────────────────────
   const toggleSort = useCallback(
@@ -300,10 +341,14 @@ export default function App() {
     if (sortMode === "name") {
       const collator = new Intl.Collator(undefined, { sensitivity: "base" });
       sorted = [...result].sort((a, b) => collator.compare(a.name, b.name));
+      if (!sortAscending) sorted.reverse();
     } else if (sortMode === "id") {
-      sorted = [...result].sort((a, b) => (a.steamAppId ?? Infinity) - (b.steamAppId ?? Infinity));
+      // Games without an AppID stay at the end in both directions.
+      const withId = result.filter((g) => g.steamAppId !== undefined);
+      withId.sort((a, b) => a.steamAppId! - b.steamAppId!);
+      if (!sortAscending) withId.reverse();
+      sorted = withId.concat(result.filter((g) => g.steamAppId === undefined));
     }
-    if (!sortAscending && sortMode !== "none") sorted = [...sorted].reverse();
 
     // Spec §4.4: checked → favorites → others, each keeping the chosen sort.
     if (selectedIds.size === 0 && favoriteIds.size === 0) return sorted;
@@ -369,7 +414,7 @@ export default function App() {
         <button
           className={"icon-button primary" + (isRunning ? " stop" : "")}
           onClick={toggleRun}
-          disabled={!isRunning && !startableSelected}
+          disabled={isStarting || (!isRunning && !startableSelected)}
           title={isRunning ? t.IdleStop : t.IdleStart}
         >
           {isRunning ? ICON_STOP : ICON_PLAY}

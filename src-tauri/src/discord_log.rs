@@ -6,14 +6,74 @@ use std::time::{Duration, Instant};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-fn log_path() -> PathBuf {
-    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("discord").join("logs").join("renderer_js.log")
+/// `%APPDATA%` folders of the stable, PTB and Canary clients.
+const CLIENT_DIRS: [&str; 3] = ["discord", "discordptb", "discordcanary"];
+
+/// Follows `renderer_js.log` of every Discord client from the moment it is created.
+pub struct LogReader {
+    files: Vec<LogFile>,
 }
 
-/// Current length of `renderer_js.log`; take this *before* the event to watch for.
-pub fn current_size() -> u64 {
-    std::fs::metadata(log_path()).map(|m| m.len()).unwrap_or(0)
+struct LogFile {
+    path: PathBuf,
+    pos: u64,
+    /// Bytes after the last line break. Kept undecoded, because a read can end in the
+    /// middle of a multi-byte character.
+    pending: Vec<u8>,
+}
+
+impl LogReader {
+    /// Starts at the current end of each log; create it *before* the event to watch for.
+    pub fn from_end() -> Self {
+        let base = PathBuf::from(std::env::var("APPDATA").unwrap_or_else(|_| ".".into()));
+        Self::at_end_of(CLIENT_DIRS.map(|dir| base.join(dir).join("logs").join("renderer_js.log")))
+    }
+
+    fn at_end_of(paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        let files = paths
+            .into_iter()
+            .map(|path| LogFile {
+                pos: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+                path,
+                pending: Vec::new(),
+            })
+            .collect();
+        Self { files }
+    }
+
+    /// Lines completed since the last call.
+    fn read_lines(&mut self) -> Vec<String> {
+        self.files.iter_mut().flat_map(LogFile::read_lines).collect()
+    }
+}
+
+impl LogFile {
+    fn read_lines(&mut self) -> Vec<String> {
+        let Ok(mut file) = File::open(&self.path) else {
+            return Vec::new();
+        };
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if len < self.pos {
+            // Log was rotated.
+            self.pos = 0;
+            self.pending.clear();
+        }
+        if file.seek(SeekFrom::Start(self.pos)).is_err() {
+            return Vec::new();
+        }
+        let mut buf = Vec::new();
+        let Ok(read) = file.read_to_end(&mut buf) else {
+            return Vec::new();
+        };
+        self.pos += read as u64;
+        self.pending.extend_from_slice(&buf);
+
+        let Some(end) = self.pending.iter().rposition(|&b| b == b'\n') else {
+            return Vec::new();
+        };
+        let complete: Vec<u8> = self.pending.drain(..=end).collect();
+        String::from_utf8_lossy(&complete).lines().map(str::to_owned).collect()
+    }
 }
 
 /// What identifies one dummy in the log (spec §7).
@@ -36,15 +96,13 @@ impl Target {
 /// Blocks until every target shows up in the log, or until `grace` has passed since
 /// the first `Running Games Changed` (non-primary games never log their path), or
 /// until `timeout`. Returns whether Discord reacted at all.
-pub fn wait_for_detection(offset: u64, targets: &[Target], timeout: Duration, grace: Duration) -> bool {
+pub fn wait_for_detection(mut log: LogReader, targets: &[Target], timeout: Duration, grace: Duration) -> bool {
     let started = Instant::now();
-    let mut pos = offset;
-    let mut pending = String::new();
     let mut detected = vec![false; targets.len()];
     let mut changed_at: Option<Instant> = None;
 
     loop {
-        for line in read_new_lines(&mut pos, &mut pending) {
+        for line in log.read_lines() {
             let line = line.to_lowercase();
             if changed_at.is_none() && line.contains("running games changed") {
                 changed_at = Some(Instant::now());
@@ -69,31 +127,6 @@ pub fn wait_for_detection(offset: u64, targets: &[Target], timeout: Duration, gr
     }
 }
 
-fn read_new_lines(pos: &mut u64, pending: &mut String) -> Vec<String> {
-    let Ok(mut file) = File::open(log_path()) else {
-        return Vec::new();
-    };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if len < *pos {
-        // Log was rotated.
-        *pos = 0;
-        pending.clear();
-    }
-    if file.seek(SeekFrom::Start(*pos)).is_err() {
-        return Vec::new();
-    }
-    let mut buf = Vec::new();
-    let Ok(read) = file.read_to_end(&mut buf) else {
-        return Vec::new();
-    };
-    *pos += read as u64;
-    pending.push_str(&String::from_utf8_lossy(&buf));
-
-    let mut lines: Vec<String> = pending.split('\n').map(str::to_owned).collect();
-    *pending = lines.pop().unwrap_or_default();
-    lines
-}
-
 /// Detection state shown in the list (spec §7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -115,10 +148,8 @@ struct Track {
     detection: Detection,
 }
 
-#[derive(Default)]
 struct TrackerState {
-    pos: u64,
-    pending: String,
+    log: LogReader,
     tracks: std::collections::HashMap<String, Track>,
 }
 
@@ -133,8 +164,8 @@ impl DetectionTracker {
     pub fn new() -> Self {
         Self {
             state: std::sync::Mutex::new(TrackerState {
-                pos: current_size(),
-                ..Default::default()
+                log: LogReader::from_end(),
+                tracks: Default::default(),
             }),
         }
     }
@@ -178,7 +209,7 @@ impl DetectionTracker {
     pub fn poll(&self) {
         let mut guard = self.state.lock().unwrap();
         let state = &mut *guard;
-        let lines = read_new_lines(&mut state.pos, &mut state.pending);
+        let lines = state.log.read_lines();
         for line in lines {
             let line = line.to_lowercase();
             let changed = line.contains("running games changed");
@@ -199,5 +230,41 @@ impl DetectionTracker {
                 track.detection = Detection::NotDetected;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn append(path: &std::path::Path, bytes: &[u8]) {
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+        file.write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn reads_new_lines_from_every_client() {
+        let dir = std::env::temp_dir().join(format!("dip-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (stable, ptb) = (dir.join("stable.log"), dir.join("ptb.log"));
+        append(&stable, b"old line\n");
+
+        let mut log = LogReader::at_end_of([stable.clone(), ptb.clone()]);
+        assert!(log.read_lines().is_empty());
+
+        // A line split in the middle of a character arrives whole.
+        let line = "c:/ゲーム/a.exe\n".as_bytes();
+        append(&stable, &line[..5]);
+        assert!(log.read_lines().is_empty());
+        append(&stable, &line[5..]);
+        append(&ptb, b"from ptb\r\n");
+        assert_eq!(log.read_lines(), ["c:/ゲーム/a.exe", "from ptb"]);
+
+        // Rotation: the file starts over.
+        std::fs::write(&stable, b"new\n").unwrap();
+        assert_eq!(log.read_lines(), ["new"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
